@@ -1379,8 +1379,8 @@
                         <th>Symbol</th>
                         <th>Name</th>
                         <th>Price</th>
-                        <th>15M Change <span class="static-badge">static</span></th>
-                        <th>1H Change <span class="static-badge">static</span></th>
+                        <th>15M Change</th>
+                        <th>1H Change</th>
                         <th>24H Change</th>
                         <th style="width:130px;">Trend (4h)</th>
                         <th>Recorded At</th>
@@ -1846,6 +1846,73 @@ async function supaSaveSnapshot(pr) {
                 daily_change: pr.daily_change,
                 spark_4h: pr.spark || null
             });
+        // Keep only the newest snapshot per symbol: delete older rows for this
+        // symbol. Without this, the latest_prices view (DISTINCT) keeps surfacing
+        // September-era rows and the table shows stale data.
+        await supaPruneSnapshotsFor(pr.symbol);
+    } catch (e) {}
+}
+
+/* Delete every snapshot row of one symbol (used when the symbol is removed). */
+async function supaDeleteSnapshotsFor(symbol) {
+    if (!supaReady()) return;
+    try {
+        await supabaseClient
+            .schema("crypto_monitor")
+            .from("price_snapshots")
+            .delete()
+            .eq("user_id", STATIC_USER_ID)
+            .eq("symbol", symbol);
+    } catch (e) {}
+}
+
+/* Delete all but the most recent snapshot rows of one symbol. */
+async function supaPruneSnapshotsFor(symbol) {
+    if (!supaReady()) return;
+    try {
+        // fetch ids of rows to keep: newest recorded_at per (user, symbol)
+        const { data, error } = await supabaseClient
+            .schema("crypto_monitor")
+            .from("price_snapshots")
+            .select("id")
+            .eq("user_id", STATIC_USER_ID)
+            .eq("symbol", symbol)
+            .order("recorded_at", { ascending: false })
+            .limit(1);
+        if (error || !data || !data.length) return;
+        const keepId = data[0].id;
+        await supabaseClient
+            .schema("crypto_monitor")
+            .from("price_snapshots")
+            .delete()
+            .eq("user_id", STATIC_USER_ID)
+            .eq("symbol", symbol)
+            .neq("id", keepId);
+    } catch (e) {}
+}
+
+/* Delete every snapshot row of symbols that are no longer active,
+   so removed symbols disappear from the table immediately. */
+async function supaCleanupRemovedSymbols() {
+    if (!supaReady()) return;
+    try {
+        const active = [...activeSymbols];
+        const { data, error } = await supabaseClient
+            .schema("crypto_monitor")
+            .from("price_snapshots")
+            .select("symbol")
+            .eq("user_id", STATIC_USER_ID);
+        if (error || !data) return;
+        const orphans = [...new Set(data.map(r => r.symbol))].filter(s => !active.includes(s));
+        for (const sym of orphans) {
+            await supabaseClient
+                .schema("crypto_monitor")
+                .from("price_snapshots")
+                .delete()
+                .eq("user_id", STATIC_USER_ID)
+                .eq("symbol", sym);
+        }
+        if (orphans.length) log(`🧹 Removed stale rows for ${orphans.length} inactive symbol(s): ${orphans.join(", ")}`, "sync");
     } catch (e) {}
 }
 
@@ -1950,7 +2017,7 @@ async function supaBootstrap() {
             hourly_change: s.hourly_change !== null ? parseFloat(s.hourly_change) : null,
             daily_change: s.daily_change !== null ? parseFloat(s.daily_change) : null,
             spark: Array.isArray(s.spark_4h) ? s.spark_4h : null,
-            time: new Date(s.recorded_at).toLocaleTimeString("en-US", { hour12: false })
+            time: s.recorded_at ? new Date(s.recorded_at).toLocaleTimeString("en-US", { hour12: false }) : "-"
         };
     });
 
@@ -1981,6 +2048,10 @@ async function supaBootstrap() {
         } catch (e) {}
     }
 
+    // Drop snapshot rows of symbols that were removed while offline,
+    // otherwise they linger forever in the table as stale data.
+    await supaCleanupRemovedSymbols();
+
     log(`✅ Supabase loaded: ${activeSymbols.size} symbols, ${Object.keys(priceResults).length} prices, ${alerts.length} alerts`, "ok");
     return true;
 }
@@ -2000,8 +2071,20 @@ function setSyncStatus(state, text) {
 /* ============================================================
    GLOBAL STATE
    ============================================================ */
-const TOP10 = ["BTC/USD"];
-const TOP30 = ["BTC/USD"];
+/* Real preset lists (previously both lists only contained BTC/USD,
+   so "Load Top 10/30" effectively added a single symbol). */
+const TOP10 = [
+    "BTC/USD", "ETH/USD", "SOL/USD", "BNB/USD", "XRP/USD",
+    "ADA/USD", "DOGE/USD", "AVAX/USD", "DOT/USD", "LINK/USD"
+];
+const TOP30 = [
+    "BTC/USD", "ETH/USD", "SOL/USD", "BNB/USD", "XRP/USD",
+    "ADA/USD", "DOGE/USD", "AVAX/USD", "DOT/USD", "LINK/USD",
+    "MATIC/USD", "LTC/USD", "TRX/USD", "ATOM/USD", "UNI/USD",
+    "ETC/USD", "XLM/USD", "NEAR/USD", "APT/USD", "FIL/USD",
+    "ARB/USD", "OP/USD", "INJ/USD", "SUI/USD", "SEI/USD",
+    "PEPE/USD", "SHIB/USD", "TON/USD", "XAU/USD", "XAG/USD"
+];
 
 let isRunning = false;
 let timerId = null;
@@ -2012,6 +2095,7 @@ let hasDoneInitialScan = false;
 
 const activeSymbols = new Set();
 const invalidSymbolMap = new Map();
+const validatedSymbolCache = new Map();  // symbol → exchange, proven-valid symbols
 const priceHistory  = {};
 const hourlyAlerts  = [];
 const dailyAlerts   = [];
@@ -2124,9 +2208,9 @@ function renderRules() {
     }
     list.innerHTML = entries.map(([sym, thr]) => `
         <div class="rule-item">
-            <span class="rule-symbols" title="${sym}">${sym}</span>
+            <span class="rule-symbols" title="${esc(sym)}">${esc(sym)}</span>
             <span class="rule-threshold">${thr}%</span>
-            <button class="rule-remove" onclick="removeRule('${sym}')" title="Remove rule">&times;</button>
+            <button class="rule-remove" onclick="removeRule('${esc(sym)}')" title="Remove rule">&times;</button>
         </div>
     `).join("");
 }
@@ -2210,6 +2294,13 @@ function normalizeSymbol(input) {
     return s;
 }
 
+/* Escape user-supplied strings (symbol names etc.) before inserting into HTML. */
+function esc(v) {
+    return String(v ?? "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
 function addSymbol(raw) {
     const sym = normalizeSymbol(raw);
     if (!sym) return false;
@@ -2234,6 +2325,8 @@ function removeSymbol(sym) {
     renderValidationSummary();
     log(`➖ Removed symbol: ${sym}`, "info");
     supaRemoveSymbol(sym);
+    // Also purge its snapshot rows, or the stale row lingers in the table/DB.
+    supaDeleteSnapshotsFor(sym);
 }
 
 function renderChips() {
@@ -2245,10 +2338,10 @@ function renderChips() {
         const ruleTag = hasRule ? ` <span style="background:rgba(255,255,255,0.3);padding:1px 5px;border-radius:3px;font-size:9px;font-weight:700;">${alertRules[s]}%</span>` : "";
         return `
             <span class="chip ${invalid ? "invalid" : ""}"
-                  title="${invalid ? invalidSymbolMap.get(s) : "Click to open chart"}"
-                  onclick="if(!${invalid}) openChartModal('${s}')">
-                ${s}${ruleTag}
-                <button onclick="event.stopPropagation(); removeSymbol('${s}')" title="Remove">&times;</button>
+                  title="${invalid ? esc(invalidSymbolMap.get(s)) : "Click to open chart"}"
+                  onclick="if(!${invalid}) openChartModal('${esc(s)}')">
+                ${esc(s)}${ruleTag}
+                <button onclick="event.stopPropagation(); removeSymbol('${esc(s)}')" title="Remove">&times;</button>
             </span>
         `;
     }).join("");
@@ -2321,6 +2414,11 @@ async function rateLimitedFetch(url) {
     return task;
 }
 async function validateSymbol(symbol) {
+    // Cache positive results per symbol: full scans already prove the symbol
+    // returns data, so we skip the extra symbol_search call (saves API quota).
+    if (validatedSymbolCache.has(symbol)) {
+        return { valid: true, exchange: validatedSymbolCache.get(symbol), cached: true };
+    }
     try {
         const base = symbol.split("/")[0];
         const url = `${SEARCH_URL}?symbol=${encodeURIComponent(base)}&apikey=${API_KEY}`;
@@ -2341,7 +2439,9 @@ async function validateSymbol(symbol) {
         });
         if (matches.length > 0) {
             const exchanges = [...new Set(matches.map(m => m.exchange).filter(Boolean))];
-            return { valid: true, exchange: exchanges.slice(0, 3).join(", ") || "Unknown", count: matches.length };
+            const exchangeStr = exchanges.slice(0, 3).join(", ") || "Unknown";
+            validatedSymbolCache.set(symbol, exchangeStr);
+            return { valid: true, exchange: exchangeStr, count: matches.length };
         }
         const exchanges = [...new Set(data.data.map(x => x.exchange).filter(Boolean))].slice(0, 5);
         return { valid: false, reason: `Pair ${symbol} not available on Twelve Data`, alternatives: exchanges };
@@ -2396,16 +2496,63 @@ function renderValidationSummary() {
     }
     box.style.display = "block";
     list.innerHTML = [...invalidSymbolMap.entries()].map(([sym, msg]) => `
-        <li><strong>${sym}</strong> — <span>${msg}</span></li>
+        <li><strong>${esc(sym)}</strong> — <span>${esc(msg)}</span></li>
     `).join("");
 }
 
 /* ============================================================
    DATA FETCHING
    ============================================================ */
+/* Compute % changes from a 15min candle series using real timestamps,
+   so results stay correct even if Twelve Data returns fewer candles or gaps.
+   v[0] = newest candle. Targets: 15m = 1 candle, 1h = 4 candles, 24h = 96 candles back. */
+function computeChangesFromSeries(v) {
+    const current = parseFloat(v[0].close);
+    if (!current || isNaN(current)) return null;
+
+    const newest = new Date(v[0].datetime.replace(" ", "T") + "Z");
+    const MIN = 60 * 1000;
+    /* Find the candle closest to `minutesAgo`, but ONLY accept it if it is
+       actually near that point in time (within tolMinutes). Otherwise the
+       window is reported as null instead of being silently computed from a
+       much older/newer candle (e.g. a 7h-old price labeled "24h change"). */
+    const findCandle = (minutesAgo, tolMinutes) => {
+        let best = null, bestDiff = Infinity;
+        for (let i = 1; i < v.length; i++) {
+            const t = new Date(v[i].datetime.replace(" ", "T") + "Z");
+            if (isNaN(t)) continue;
+            const diffMin = Math.abs((newest - t) / MIN - minutesAgo);
+            if (diffMin < bestDiff) { bestDiff = diffMin; best = v[i]; }
+        }
+        return (best !== null && bestDiff <= tolMinutes) ? best : null;
+    };
+    const pct = (c) => {
+        if (!c) return null;
+        const prev = parseFloat(c.close);
+        return (prev && prev > 0) ? ((current - prev) / prev) * 100 : null;
+    };
+
+    const sparkSeries = [];
+    const limit = Math.min(v.length, 16);
+    for (let i = limit - 1; i >= 0; i--) {
+        const p = parseFloat(v[i].close);
+        if (!isNaN(p)) sparkSeries.push(p);
+    }
+
+    return {
+        price: current,
+        m15_change: pct(findCandle(15, 7.5)),           // exact previous candle ± half a candle
+        hourly_change: pct(findCandle(60, 15)),         // 4 candles back ± 1 candle
+        daily_change: pct(findCandle(24 * 60, 60)),     // 96 candles back ± 4 candles
+        spark: sparkSeries,
+        candle_time: v[0].datetime,
+        candles: v.length
+    };
+}
+
 async function fetchFullData(symbol) {
     try {
-        const url = `${SERIES_URL}?symbol=${encodeURIComponent(symbol)}&interval=15min&outputsize=100&apikey=${API_KEY}`;
+        const url = `${SERIES_URL}?symbol=${encodeURIComponent(symbol)}&interval=15min&outputsize=120&apikey=${API_KEY}`;
         const res = await rateLimitedFetch(url);
         if (!res.ok) {
             if (res.status === 404) return { error: "Symbol not found on Twelve Data" };
@@ -2415,31 +2562,15 @@ async function fetchFullData(symbol) {
         if (data.status === "error" || !data.values || data.values.length < 2) {
             return { error: data.message || "Insufficient data" };
         }
-        const v = data.values;
-        const current = parseFloat(v[0].close);
-        if (!current) return { error: "Invalid price" };
-        const priceAgo = (i) => v[i] ? parseFloat(v[i].close) : null;
-        const pct = (prev) => (prev && prev > 0) ? ((current - prev) / prev) * 100 : null;
-
-        const sparkSeries = [];
-        const limit = Math.min(v.length, 16);
-        for (let i = limit - 1; i >= 0; i--) {
-            const p = parseFloat(v[i].close);
-            if (!isNaN(p)) sparkSeries.push(p);
-        }
-        return {
-            price: current,
-            m15_change: pct(priceAgo(1)),
-            hourly_change: pct(priceAgo(4)),
-            daily_change: pct(priceAgo(96)),
-            spark: sparkSeries
-        };
+        return computeChangesFromSeries(data.values) || { error: "Invalid price" };
     } catch (e) { return { error: e.message }; }
 }
 
 async function fetchLightData(symbol) {
+    /* Light scan now computes ALL windows (15m/1h/24h) from the same series,
+       so hourly/15m values are refreshed every cycle instead of being frozen. */
     try {
-        const url = `${SERIES_URL}?symbol=${encodeURIComponent(symbol)}&interval=15min&outputsize=97&apikey=${API_KEY}`;
+        const url = `${SERIES_URL}?symbol=${encodeURIComponent(symbol)}&interval=15min&outputsize=120&apikey=${API_KEY}`;
         const res = await rateLimitedFetch(url);
         if (!res.ok) {
             if (res.status === 404) return { error: "Symbol not found on Twelve Data" };
@@ -2449,32 +2580,35 @@ async function fetchLightData(symbol) {
         if (data.status === "error" || !data.values || data.values.length < 2) {
             return { error: data.message || "Insufficient data" };
         }
-        const v = data.values;
-        const current = parseFloat(v[0].close);
-        if (!current) return { error: "Invalid price" };
-        const p24 = v[96] ? parseFloat(v[96].close) : null;
-        const daily = (p24 && p24 > 0) ? ((current - p24) / p24) * 100 : null;
-
-        const sparkSeries = [];
-        const limit = Math.min(v.length, 16);
-        for (let i = limit - 1; i >= 0; i--) {
-            const p = parseFloat(v[i].close);
-            if (!isNaN(p)) sparkSeries.push(p);
-        }
-        return { price: current, daily_change: daily, spark: sparkSeries };
+        return computeChangesFromSeries(data.values) || { error: "Invalid price" };
     } catch (e) { return { error: e.message }; }
 }
 
 /* ============================================================
    ALERTS
    ============================================================ */
+const recentAlertKeys = new Set();   // `${symbol}|${label}|${rounded}` — real dedup across shifts
+const ALERT_TTL_MS = 2 * 60 * 1000;  // same key can re-alert after 2 minutes
+
+function isDuplicateAlert(symbol, label, change) {
+    const key = `${symbol}|${label || "24h"}|${change.toFixed(2)}`;
+    const now = Date.now();
+    for (const k of [...recentAlertKeys]) {
+        if (now - k.ts > ALERT_TTL_MS) recentAlertKeys.delete(k.key);
+    }
+    if (recentAlertKeys.has(key)) return true;
+    recentAlertKeys.add(key);
+    return false;
+}
+
 function pushDailyAlert(symbol, name, price, change) {
+    if (isDuplicateAlert(symbol, "24h", change)) return;
     const a = {
         symbol, name, price, change: change.toFixed(2),
         type: change > 0 ? "pump" : "dump",
+        label: "24h",
         time: new Date().toLocaleString("en-US", { hour12: false })
     };
-    if (dailyAlerts[0] && dailyAlerts[0].symbol === symbol && dailyAlerts[0].change === a.change) return;
     dailyAlerts.unshift(a);
     if (dailyAlerts.length > 50) dailyAlerts.pop();
     log(`📅 24h ${a.type === "pump" ? "PUMP" : "DUMP"}: ${symbol} ${a.change}%`, "err");
@@ -2482,13 +2616,12 @@ function pushDailyAlert(symbol, name, price, change) {
 }
 
 function pushHourlyAlert(symbol, name, price, change, label = "1h") {
+    if (isDuplicateAlert(symbol, label, change)) return;
     const a = {
         symbol, name, price, change: change.toFixed(2),
         type: change > 0 ? "pump" : "dump",
         label, time: new Date().toLocaleString("en-US", { hour12: false })
     };
-    if (hourlyAlerts[0] && hourlyAlerts[0].symbol === symbol &&
-        hourlyAlerts[0].change === a.change && hourlyAlerts[0].label === label) return;
     hourlyAlerts.unshift(a);
     if (hourlyAlerts.length > 50) hourlyAlerts.pop();
     log(`⏱ ${label} ${a.type === "pump" ? "PUMP" : "DUMP"}: ${symbol} ${a.change}%`, "err");
@@ -2543,18 +2676,22 @@ async function lightCheckSymbol(symbol) {
     priceHistory[symbol] = { price: data.price, name: symbol, time: now };
     if (data.daily_change !== null && Math.abs(data.daily_change) >= threshold)
         pushDailyAlert(symbol, symbol, data.price, data.daily_change);
-    const prev = priceResults[symbol] || {};
+    if (data.hourly_change !== null && Math.abs(data.hourly_change) >= threshold)
+        pushHourlyAlert(symbol, symbol, data.price, data.hourly_change, "1h");
+    if (data.m15_change !== null && Math.abs(data.m15_change) >= threshold)
+        pushHourlyAlert(symbol, symbol, data.price, data.m15_change, "15m");
     priceResults[symbol] = {
         symbol, name: symbol, price: data.price,
-        m15_change: prev.m15_change ?? null,
-        hourly_change: prev.hourly_change ?? null,
+        m15_change: data.m15_change,
+        hourly_change: data.hourly_change,
         daily_change: data.daily_change,
         spark: data.spark,
+        candle_time: data.candle_time,
         time: new Date().toLocaleTimeString("en-US", { hour12: false })
     };
     renderPrices();
     supaSaveSnapshot(priceResults[symbol]);
-    log(`✔ [24h] ${symbol}: ${data.price} | 24h: ${fmtVal(data.daily_change)}`, "ok");
+    log(`✔ [24h] ${symbol}: ${data.price} | 15m: ${fmtVal(data.m15_change)} | 1h: ${fmtVal(data.hourly_change)} | 24h: ${fmtVal(data.daily_change)}`, "ok");
     return data;
 }
 
@@ -2747,12 +2884,12 @@ function renderAlertColumn(list, containerId, emptyText) {
     const c = document.getElementById(containerId);
     if (!list.length) { c.innerHTML = `<p class="empty">${emptyText}</p>`; return; }
     c.innerHTML = list.slice(0, 20).map(a => `
-        <div class="alert ${a.type}" onclick="openChartModal('${a.symbol}')" title="Click to open chart">
-            <span class="badge">${a.type === "pump" ? "🚀 PUMP" : "📉 DUMP"}${a.label ? " · " + a.label : ""}</span>
-            <strong>${a.name} (${a.symbol})</strong>
+        <div class="alert ${a.type}" onclick="openChartModal('${esc(a.symbol)}')" title="Click to open chart">
+            <span class="badge">${a.type === "pump" ? "🚀 PUMP" : "📉 DUMP"}${a.label ? " · " + esc(a.label) : ""}</span>
+            <strong>${esc(a.name)} (${esc(a.symbol)})</strong>
             <span class="change">${a.change > 0 ? "+" : ""}${a.change}%</span>
             <span class="price">@ ${a.price}</span>
-            <span class="time">${a.time}</span>
+            <span class="time">${esc(a.time)}</span>
         </div>
     `).join("");
 }
@@ -2815,23 +2952,23 @@ function renderPrices() {
         const d = fmtPct(p.daily_change);
         const sparkSVG = buildSparklineSVG(p.spark);
         return `
-            <tr onclick="openChartModal('${p.symbol}')" title="Click to open chart">
+            <tr onclick="openChartModal('${esc(p.symbol)}')" title="Click to open chart">
                 <td style="text-align:center;">
                     <div class="table-actions">
                         <button class="chart-col-btn" data-tooltip="Chart" title="View chart"
-                                onclick="event.stopPropagation(); openChartModal('${p.symbol}')">📈</button>
+                                onclick="event.stopPropagation(); openChartModal('${esc(p.symbol)}')">📈</button>
                         <button class="chart-col-btn compare" data-tooltip="Compare" title="Compare"
-                                onclick="event.stopPropagation(); openCompareModal('${p.symbol}')">⇄</button>
+                                onclick="event.stopPropagation(); openCompareModal('${esc(p.symbol)}')">⇄</button>
                     </div>
                 </td>
-                <td><strong>${p.symbol}</strong></td>
-                <td>${p.name}</td>
+                <td><strong>${esc(p.symbol)}</strong></td>
+                <td>${esc(p.name)}</td>
                 <td class="num">${p.price}</td>
                 <td class="num" style="color:${m.color}; font-weight:700;">${m.text}</td>
                 <td class="num" style="color:${h.color}; font-weight:700;">${h.text}</td>
                 <td class="num" style="color:${d.color}; font-weight:700;">${d.text}</td>
                 <td><span class="sparkline-cell">${sparkSVG}</span></td>
-                <td style="color:var(--text-3);">${p.time}</td>
+                <td style="color:var(--text-3);" title="${esc(p.candle_time || "")}">${esc(p.time)}</td>
             </tr>
         `;
     }).join("");
@@ -2995,12 +3132,12 @@ function buildSymbolSelectOptions(currentSymbol) {
     let html = "";
     if (activeSorted.length) {
         html += `<optgroup label="Active Symbols">`;
-        html += activeSorted.map(s => `<option value="${s}" ${s === currentSymbol ? "selected" : ""}>${s}</option>`).join("");
+        html += activeSorted.map(s => `<option value="${esc(s)}" ${s === currentSymbol ? "selected" : ""}>${esc(s)}</option>`).join("");
         html += `</optgroup>`;
     }
     if (customOnly.length) {
         html += `<optgroup label="Custom (loaded manually)">`;
-        html += customOnly.map(s => `<option value="${s}" ${s === currentSymbol ? "selected" : ""}>⭐ ${s}</option>`).join("");
+        html += customOnly.map(s => `<option value="${esc(s)}" ${s === currentSymbol ? "selected" : ""}>⭐ ${esc(s)}</option>`).join("");
         html += `</optgroup>`;
     }
     return html;
